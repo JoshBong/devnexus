@@ -49,57 +49,74 @@ fi
 `;
 }
 
+// A change to any file under one of these directories (or a file with exactly that name) is an API change.
+const API_DIRS = ['route', 'routes', 'router', 'routers', 'api', 'endpoint', 'endpoints', 'controller', 'controllers', 'schema', 'schemas'];
+const API_PATHSPECS = API_DIRS.flatMap((d) => [`':(glob)**/${d}'`, `':(glob)**/${d}/**'`]).join(' ');
+
 function hookScript(vaultName) {
   return `#!/usr/bin/env bash
 ${HOOK_MARKER}
 # Blocks push when API-related files changed without updating API_CONTRACTS.md
 # To skip: git push --no-verify
 
-CONTRACTS_FILE="../${vaultName}/API_CONTRACTS.md"
-# The contract as it was at the last API push from this clone (or when this hook was installed), and the commit pushed
-LAST_FILE="$(git rev-parse --git-dir)/devnexus-contract"
+GIT_COMMON="$(git rev-parse --git-common-dir)" # the main checkout's .git, from any worktree
+CONTRACTS_FILE="$(CDPATH= cd "$GIT_COMMON/../.." && pwd)/${vaultName}/API_CONTRACTS.md"
+# First line: the contract's hash at the last push with new API changes (or when this hook was installed).
+# Then one id per API commit already pushed with a contract update.
+SEEN_FILE="$GIT_COMMON/devnexus-contract"
+API=(${API_PATHSPECS})
+ZERO="0000000000000000000000000000000000000000"
 
-# Collect changed files across all refs being pushed
-CHANGED=""
-TIP=""
-while read local_ref local_sha remote_ref remote_sha; do
-  if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
-    continue
+# commits on stdin -> an id for each one that touches the API. A rebase keeps the id; an edited change gets a new one.
+api_ids() {
+  git diff-tree --stdin --root -r -p -U0 --no-ext-diff -- "\${API[@]}" | git patch-id --stable |
+    while read -r patch commit; do echo "$patch $(git show -s --format=%at "$commit")"; done
+}
+# merge commits on stdin -> an id for each one that changes the API itself, beyond what it merged
+merge_ids() {
+  while read -r commit; do
+    edit=$(git diff-tree --cc --no-commit-id -r --no-ext-diff "$commit" -- "\${API[@]}")
+    [ -n "$edit" ] && echo "$edit" | git hash-object --stdin
+  done
+}
+
+API_CHANGED=""
+IDS=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$ZERO" ] && continue
+  BASE="$remote_sha"
+  if ! git cat-file -e "$BASE" 2>/dev/null; then
+    # A new branch, or a remote commit never fetched: start from the last commit any remote branch has
+    BASE=$(git merge-base "$local_sha" $(git for-each-ref --format='%(objectname)' refs/remotes) 2>/dev/null)
   fi
-  if [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
-    BASE=$(git merge-base "$local_sha" main 2>/dev/null || git merge-base "$local_sha" master 2>/dev/null || echo "")
-  else
-    BASE="$remote_sha"
-  fi
-  if [ -n "$BASE" ]; then
-    FILES=$(git diff --name-only "$BASE" "$local_sha" 2>/dev/null)
-    if [ -n "$FILES" ]; then
-      CHANGED="$CHANGED $FILES"
-      TIP="$local_sha"
-    fi
-  fi
+  [ -n "$BASE" ] || continue
+  FILES=$(git -c core.quotePath=false diff --name-only --no-renames "$BASE" "$local_sha" -- "\${API[@]}" 2>/dev/null)
+  [ -n "$FILES" ] || continue
+  API_CHANGED="$API_CHANGED$FILES"$'\\n'
+
+  # Commits already on a remote (a teammate's, merged in from main) are not this push's to answer for.
+  IDS="$IDS$(git rev-list --no-merges "$BASE..$local_sha" --not --remotes | api_ids)"$'\\n'
+  IDS="$IDS$(git rev-list --merges "$BASE..$local_sha" --not --remotes | merge_ids)"$'\\n'
+  # A force push can also take API commits away. One that a rebase put back under a new hash is not gone.
+  KEPT=$(git rev-list --no-merges "$BASE..$local_sha" | api_ids)
+  while read -r id; do
+    [ -z "$id" ] || [[ "$KEPT" == *"$id"* ]] || IDS="\${IDS}dropped $id"$'\\n'
+  done <<< "$(git rev-list --no-merges "$local_sha..$BASE" | api_ids)"
 done
 
-if [ -z "$CHANGED" ]; then
-  exit 0
-fi
+[ -n "$API_CHANGED" ] || exit 0
 
-# Check for API-related file changes (directory-based matching)
-API_CHANGED=$(echo "$CHANGED" | tr ' ' '\\n' | grep -E "(^|/)(routes?|routers?|api|endpoints?|controllers?|schemas?)(/|$)" | grep -v "^$" | sort -u)
+NEW=$(echo "$IDS" | grep . | sort -u)
+[ -f "$SEEN_FILE" ] && NEW=$(echo "$NEW" | grep -vxFf "$SEEN_FILE")
+# Nothing here that hasn't been through this check: a retry, a rebase, a local merge
+[ -n "$NEW" ] || exit 0
 
-if [ -z "$API_CHANGED" ]; then
-  exit 0
-fi
-
-# The contract lives in the vault, a repo of its own, so it never shows up in this push.
-# Look at the file itself: did it change since the last API push from here?
+# The contract lives in the vault, a repo of its own, so it never shows up in this push: look at the file itself.
 contract_updated() {
   [ -f "$CONTRACTS_FILE" ] || return 1
-  [ -f "$LAST_FILE" ] || return 0 # installed by an older devnexus: nothing to compare with yet, so start from here
-  read -r last_hash last_tip < "$LAST_FILE"
-  [ "$(git hash-object "$CONTRACTS_FILE")" != "$last_hash" ] && return 0
-  # Same contract, but that push never reached the remote (rejected, then retried): still the same change
-  [ "$last_tip" != "none" ] && [ -z "$(git branch -r --contains "$last_tip" 2>/dev/null)" ]
+  [ -f "$SEEN_FILE" ] || return 0 # installed by an older devnexus: nothing to compare with yet, so start from here
+  read -r last_hash _ < "$SEEN_FILE"
+  [ "$(git hash-object "$CONTRACTS_FILE")" != "$last_hash" ]
 }
 
 if ! contract_updated; then
@@ -107,7 +124,7 @@ if ! contract_updated; then
   echo "devnexus: contract drift detected — push blocked"
   echo ""
   echo "API-related files changed:"
-  echo "$API_CHANGED" | sed 's/^/  /'
+  echo "$API_CHANGED" | grep . | sort -u | sed 's/^/  /'
   echo ""
   echo "Update $CONTRACTS_FILE then push again."
   echo "If no contract changed: git push --no-verify"
@@ -115,7 +132,11 @@ if ! contract_updated; then
   exit 1
 fi
 
-echo "$(git hash-object "$CONTRACTS_FILE") $TIP" > "$LAST_FILE"
+{
+  git hash-object "$CONTRACTS_FILE"
+  [ -f "$SEEN_FILE" ] && tail -n +2 "$SEEN_FILE"
+  echo "$NEW"
+} > "$SEEN_FILE.tmp" && mv "$SEEN_FILE.tmp" "$SEEN_FILE"
 exit 0
 `;
 }
@@ -125,7 +146,7 @@ function rememberContract(repoAbsDir, vaultName) {
   const contract = path.join(repoAbsDir, '..', vaultName, 'API_CONTRACTS.md');
   if (!fs.existsSync(contract)) return;
   const hash = execFileSync('git', ['hash-object', contract], { cwd: repoAbsDir, encoding: 'utf-8' }).trim();
-  fs.writeFileSync(path.join(repoAbsDir, '.git', 'devnexus-contract'), `${hash} none\n`);
+  fs.writeFileSync(path.join(repoAbsDir, '.git', 'devnexus-contract'), `${hash}\n`);
 }
 
 export function installContractHook(repoAbsDir, vaultName) {

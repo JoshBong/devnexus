@@ -17,8 +17,9 @@ devnexus installs three git hooks per tracked repo. They enforce contract consis
 1. Diffs the commits being pushed against the remote
 2. Checks if any files in API-related directories were modified:
    - `routes/`, `routers/`, `api/`, `endpoints/`, `controllers/`, `schemas/`
-3. Checks if `API_CONTRACTS.md` in the vault changed since your last API push from this clone (the vault is its own repo, so the contract never appears in the push itself)
-4. If API files changed but the contract didn't → **blocks the push**
+3. Skips API commits that already went through this check with a contract update, so retrying a rejected push, rebasing, or merging a branch locally doesn't ask again
+4. For anything new, checks if `API_CONTRACTS.md` in the vault changed since the last API push (the vault is its own repo, so the contract never appears in the push itself)
+5. If there are new API changes but the contract didn't change → **blocks the push**
 
 ### What You See
 
