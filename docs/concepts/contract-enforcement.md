@@ -23,7 +23,7 @@ When you run `git push`, the pre-push hook:
 
 1. Diffs staged changes against the last push
 2. Checks if any files in API-related directories changed (`routes/`, `routers/`, `api/`, `endpoints/`, `controllers/`, `schemas/`)
-3. If API files changed but `API_CONTRACTS.md` was NOT updated → **blocks the push**
+3. If API files changed but the vault's `API_CONTRACTS.md` has NOT changed since your last API push → **blocks the push**
 
 ```bash
 $ git push

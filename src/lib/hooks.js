@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
@@ -55,20 +56,27 @@ ${HOOK_MARKER}
 # To skip: git push --no-verify
 
 CONTRACTS_FILE="../${vaultName}/API_CONTRACTS.md"
+# The contract as it was at the last API push from this clone (or when this hook was installed), and the commit pushed
+LAST_FILE="$(git rev-parse --git-dir)/devnexus-contract"
 
 # Collect changed files across all refs being pushed
 CHANGED=""
+TIP=""
 while read local_ref local_sha remote_ref remote_sha; do
   if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
     continue
   fi
   if [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
     BASE=$(git merge-base "$local_sha" main 2>/dev/null || git merge-base "$local_sha" master 2>/dev/null || echo "")
-    if [ -n "$BASE" ]; then
-      CHANGED="$CHANGED $(git diff --name-only "$BASE" "$local_sha" 2>/dev/null)"
-    fi
   else
-    CHANGED="$CHANGED $(git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null)"
+    BASE="$remote_sha"
+  fi
+  if [ -n "$BASE" ]; then
+    FILES=$(git diff --name-only "$BASE" "$local_sha" 2>/dev/null)
+    if [ -n "$FILES" ]; then
+      CHANGED="$CHANGED $FILES"
+      TIP="$local_sha"
+    fi
   fi
 done
 
@@ -83,10 +91,18 @@ if [ -z "$API_CHANGED" ]; then
   exit 0
 fi
 
-# Check if API_CONTRACTS.md was updated in this push
-CONTRACTS_UPDATED=$(echo "$CHANGED" | tr ' ' '\\n' | grep -c "API_CONTRACTS\\.md")
+# The contract lives in the vault, a repo of its own, so it never shows up in this push.
+# Look at the file itself: did it change since the last API push from here?
+contract_updated() {
+  [ -f "$CONTRACTS_FILE" ] || return 1
+  [ -f "$LAST_FILE" ] || return 0 # installed by an older devnexus: nothing to compare with yet, so start from here
+  read -r last_hash last_tip < "$LAST_FILE"
+  [ "$(git hash-object "$CONTRACTS_FILE")" != "$last_hash" ] && return 0
+  # Same contract, but that push never reached the remote (rejected, then retried): still the same change
+  [ "$last_tip" != "none" ] && [ -z "$(git branch -r --contains "$last_tip" 2>/dev/null)" ]
+}
 
-if [ "$CONTRACTS_UPDATED" -eq 0 ]; then
+if ! contract_updated; then
   echo ""
   echo "devnexus: contract drift detected — push blocked"
   echo ""
@@ -99,8 +115,17 @@ if [ "$CONTRACTS_UPDATED" -eq 0 ]; then
   exit 1
 fi
 
+echo "$(git hash-object "$CONTRACTS_FILE") $TIP" > "$LAST_FILE"
 exit 0
 `;
+}
+
+// Remember the contract as it is now, so the first API push has something to compare with.
+function rememberContract(repoAbsDir, vaultName) {
+  const contract = path.join(repoAbsDir, '..', vaultName, 'API_CONTRACTS.md');
+  if (!fs.existsSync(contract)) return;
+  const hash = execFileSync('git', ['hash-object', contract], { cwd: repoAbsDir, encoding: 'utf-8' }).trim();
+  fs.writeFileSync(path.join(repoAbsDir, '.git', 'devnexus-contract'), `${hash} none\n`);
 }
 
 export function installContractHook(repoAbsDir, vaultName) {
@@ -127,6 +152,7 @@ export function installContractHook(repoAbsDir, vaultName) {
 
   fs.writeFileSync(hookPath, script);
   fs.chmodSync(hookPath, '755');
+  rememberContract(repoAbsDir, vaultName);
   return { installed: true, updated: false };
 }
 
